@@ -22,16 +22,11 @@ jobs:
         run: |
           mkdir -p source
           unzip -q -o NEXORA-Launcher-Source.zip -d source
-
-          SETTINGS_FILE=$(find source -type f \
-            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-            -print -quit)
-
+          SETTINGS_FILE=$(find source -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -print -quit)
           if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: Gradle settings file not found in ZIP"
+            echo "ERROR: settings.gradle not found in ZIP"
             exit 1
           fi
-
           PROJECT_DIR=$(dirname "$SETTINGS_FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           echo "Project directory: $PROJECT_DIR"
@@ -46,62 +41,77 @@ jobs:
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
-
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found"
             exit 1
           fi
-
           yes | "$SDKMANAGER" --licenses || true
           "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
-
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
 
-      - name: Set compile SDK to 36
+      - name: Set compile SDK to 36 and Java target to 17
         run: |
-          find source -type f \( -name "build.gradle" -o -name "build.gradle.kts" \) -exec sed -i -E \
-            's/(compileSdk[[:space:]]*=?[[:space:]]*)37([^0-9]|$)/\136\2/g' {} +
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
 
-          echo "Compile SDK declarations:"
-          grep -R -n "compileSdk" source --include="build.gradle" --include="build.gradle.kts" || true
+          root = Path('source')
+          gradle_files = list(root.rglob('build.gradle')) + list(root.rglob('build.gradle.kts'))
+          app_files = [p for p in gradle_files if p.parent.name == 'app']
+          if not app_files:
+              raise SystemExit('ERROR: app/build.gradle or app/build.gradle.kts not found')
+
+          for path in app_files:
+              text = path.read_text()
+              text = re.sub(r'(compileSdk\s*(?:=\s*)?)37\b', r'\g<1>36', text)
+              match = re.search(r'\bandroid\s*\{', text)
+              if not match:
+                  raise SystemExit(f'ERROR: android {{ }} block not found in {path}')
+
+              # Find the closing brace of the android block.
+              opening = text.find('{', match.start())
+              depth = 0
+              closing = None
+              for i in range(opening, len(text)):
+                  if text[i] == '{':
+                      depth += 1
+                  elif text[i] == '}':
+                      depth -= 1
+                      if depth == 0:
+                          closing = i
+                          break
+              if closing is None:
+                  raise SystemExit(f'ERROR: unmatched android block in {path}')
+
+              block = text[opening:closing]
+              if 'compileOptions' not in block:
+                  if path.suffix == '.kts':
+                      config = '''\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n'''
+                  else:
+                      config = '''\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n'''
+                  text = text[:closing] + config + text[closing:]
+              path.write_text(text)
+              print(f'Updated {path}: compileSdk 36, Java source/target 17')
+          PY
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
 
-      - name: Align Java and Kotlin JVM targets
-        run: |
-          cat > "$RUNNER_TEMP/nexora-jvm17.init.gradle" <<'GRADLE_EOF'
-          allprojects {
-              tasks.withType(org.gradle.api.tasks.compile.JavaCompile).configureEach {
-                  sourceCompatibility = '17'
-                  targetCompatibility = '17'
-              }
-
-              tasks.configureEach { task ->
-                  if (task.name.toLowerCase().contains('kotlin') && task.hasProperty('kotlinOptions')) {
-                      task.kotlinOptions.jvmTarget = '17'
-                  }
-              }
-          }
-          GRADLE_EOF
-
       - name: Build debug APK
         run: |
           cd "$PROJECT_DIR"
-          gradle --no-daemon -I "$RUNNER_TEMP/nexora-jvm17.init.gradle" assembleDebug
+          gradle --no-daemon assembleDebug
 
       - name: Find generated APK
         run: |
-          APK=$(find "$PROJECT_DIR" -type f -path "*/outputs/apk/debug/*.apk" -print -quit)
-
+          APK=$(find "$PROJECT_DIR" -type f -path '*/outputs/apk/debug/*.apk' -print -quit)
           if [ -z "$APK" ]; then
             echo "ERROR: APK was not generated"
             exit 1
           fi
-
           echo "APK_PATH=$APK" >> "$GITHUB_ENV"
           echo "Generated APK: $APK"
 
@@ -112,6 +122,7 @@ jobs:
           path: ${{ env.APK_PATH }}
           if-no-files-found: error
           retention-days: 7
+
 
 
 
