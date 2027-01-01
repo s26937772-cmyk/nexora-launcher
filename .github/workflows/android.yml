@@ -23,11 +23,11 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK Platform 37
-        run: sdkmanager 'platforms;android-37' 'build-tools;37.0.0'
+      - name: Install Android SDK packages
+        run: |
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          yes | sdkmanager --licenses || true
+          sdkmanager --install 'platforms;android-37' 'build-tools;37.0.0' 'platform-tools'
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -43,3 +43,4 @@ jobs:
           name: nexora-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+
