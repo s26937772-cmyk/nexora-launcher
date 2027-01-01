@@ -18,106 +18,39 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract and validate launcher ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
-          ZIP_FILE="NEXORA-Launcher-Source.zip"
-          test -f "$ZIP_FILE" || { echo "ERROR: $ZIP_FILE is missing from repository root"; exit 1; }
-          unzip -t "$ZIP_FILE"
-          mkdir -p source
-          unzip -q -o "$ZIP_FILE" -d source
-          SETTINGS_FILE=$(find source -type f \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -print -quit)
-          test -n "$SETTINGS_FILE" || { echo "ERROR: settings.gradle(.kts) not found inside ZIP"; exit 1; }
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project directory: $PROJECT_DIR"
-          echo "Project files:"
-          find "$PROJECT_DIR" -maxdepth 4 -type f | sort | head -200
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
       - name: Install Android SDK 36
-        shell: bash
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager --install \
+            'platforms;android-36' \
+            'build-tools;36.0.0' \
+            'platform-tools'
+
+      - name: Validate and extract fixed source ZIP
         run: |
           set -euo pipefail
-          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)
-          test -n "$SDKMANAGER" || { echo "ERROR: sdkmanager not found under $SDK_ROOT"; exit 1; }
-          yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" --install 'platforms;android-36' 'build-tools;36.0.0' 'platform-tools'
-          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
-
-      - name: Apply verified Android and Kotlin build fixes
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          root = Path('source')
-          gradle_files = list(root.rglob('build.gradle')) + list(root.rglob('build.gradle.kts'))
-          app_files = [p for p in gradle_files if p.parent.name == 'app']
-          if not app_files:
-              raise SystemExit('ERROR: app/build.gradle(.kts) not found in extracted ZIP')
-
-          for path in app_files:
-              text = path.read_text()
-              text = re.sub(r'(compileSdk\s*(?:=\s*)?)37\b', r'\g<1>36', text)
-              android_match = re.search(r'\bandroid\s*\{', text)
-              if not android_match:
-                  raise SystemExit(f'ERROR: android {{ }} block not found in {path}')
-              opening = text.find('{', android_match.start())
-              depth = 0
-              closing = None
-              for i in range(opening, len(text)):
-                  if text[i] == '{':
-                      depth += 1
-                  elif text[i] == '}':
-                      depth -= 1
-                      if depth == 0:
-                          closing = i
-                          break
-              if closing is None:
-                  raise SystemExit(f'ERROR: unmatched android block in {path}')
-
-              block = text[opening:closing]
-              if 'compileOptions' not in block:
-                  if path.suffix == '.kts':
-                      config = '\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n'
-                  else:
-                      config = '\n    compileOptions {\n        sourceCompatibility JavaVersion.VERSION_17\n        targetCompatibility JavaVersion.VERSION_17\n    }\n'
-                  text = text[:closing] + config + text[closing:]
-              path.write_text(text)
-              print(f'Configured compileSdk 36 and Java 17 in {path}')
-
-          # The latest Actions log identified this exact Kotlin compiler error:
-          # MainActivity.kt:218:90 Unresolved reference: asImageBitmap
-          activity_files = list(root.rglob('MainActivity.kt'))
-          if not activity_files:
-              raise SystemExit('ERROR: MainActivity.kt not found in extracted ZIP')
-          for path in activity_files:
-              text = path.read_text()
-              import_line = 'import androidx.compose.ui.graphics.asImageBitmap'
-              if 'asImageBitmap(' in text and import_line not in text:
-                  package_match = re.search(r'^package[^\n]*\n', text, re.MULTILINE)
-                  if not package_match:
-                      raise SystemExit(f'ERROR: package declaration not found in {path}')
-                  text = text[:package_match.end()] + '\n' + import_line + text[package_match.end():]
-                  path.write_text(text)
-                  print(f'Added missing asImageBitmap import to {path}')
-              else:
-                  print(f'No asImageBitmap import change needed in {path}')
-          PY
-
-          echo 'Final compileSdk and JVM configuration:'
-          grep -R -n -E 'compileSdk|sourceCompatibility|targetCompatibility|asImageBitmap' "$PROJECT_DIR" --include='build.gradle' --include='build.gradle.kts' --include='MainActivity.kt' || true
+          ZIP_FILE="NEXORA-Launcher-Source-FIXED.zip"
+          test -f "$ZIP_FILE" || {
+            echo "ERROR: Upload $ZIP_FILE to the repository root."
+            exit 1
+          }
+          unzip -t "$ZIP_FILE"
+          mkdir -p source
+          unzip -q -o "$ZIP_FILE" -d source
+          PROJECT_DIR="source/nexora-launcher"
+          test -f "$PROJECT_DIR/settings.gradle.kts"
+          test -f "$PROJECT_DIR/app/build.gradle.kts"
+          test -f "$PROJECT_DIR/app/src/main/java/com/nexora/launcher/MainActivity.kt"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -125,26 +58,15 @@ jobs:
           gradle-version: '8.11.1'
 
       - name: Build debug APK
-        shell: bash
         run: |
-          set -o pipefail
           cd "$PROJECT_DIR"
-          gradle --no-daemon --stacktrace assembleDebug 2>&1 | tee "$RUNNER_TEMP/nexora-build.log"
-
-      - name: Find generated APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          APK=$(find "$PROJECT_DIR" -type f -path '*/outputs/apk/debug/*.apk' -print -quit)
-          test -n "$APK" || { echo 'ERROR: APK was not generated'; exit 1; }
-          echo "APK_PATH=$APK" >> "$GITHUB_ENV"
-          echo "Generated APK: $APK"
+          gradle --no-daemon --stacktrace :app:assembleDebug
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
           name: NEXORA-Launcher-APK
-          path: ${{ env.APK_PATH }}
+          path: source/nexora-launcher/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 7
 
